@@ -254,7 +254,8 @@ const I={
 let S=load();
 let tok=null, tokExp=0, busy=false, tab='semana', wOff=0;
 let VIEW=[], EVMAP={}, CALPICK=[], CONNECTED=false;
-let dirty=false, saving=false, saveTimer=null;
+let dirty=false, saving=false, saveTimer=null, lastCfg='', rev=0, saveFails=0;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 let sundaySig='';
 let wheelChore=null, wheelRot=0, spinning=false, wheelResult=null;
 let pendingMonth=null;
@@ -323,10 +324,33 @@ function auth(){
   });
 }
 async function api(path,opt={}){
-  const r=await fetch('https://www.googleapis.com/calendar/v3'+path,{...opt,headers:{Authorization:'Bearer '+tok,'Content-Type':'application/json'}});
-  if(r.status===401){ tok=null; tokExp=0; const e=new Error('La sesión de Google caducó. Toca «Conectar con Google».'); e.status=401; throw e; }
-  if(!r.ok){ let m='Error '+r.status; try{ m=(await r.json()).error.message; }catch(e){} const err=new Error(m); err.status=r.status; throw err; }
-  return r.status===204?null:r.json();
+  const url='https://www.googleapis.com/calendar/v3'+path;
+  let attempt=0;
+  for(;;){
+    let r;
+    try{
+      r=await fetch(url,{...opt,headers:{Authorization:'Bearer '+tok,'Content-Type':'application/json'}});
+    }catch(e){
+      if(attempt>=4) throw e;
+      await sleep(600*Math.pow(2,attempt)+Math.random()*400); attempt++; continue;
+    }
+    if(r.status===401){ tok=null; tokExp=0; const e=new Error('La sesión de Google caducó. Toca «Conectar con Google».'); e.status=401; throw e; }
+    if(r.status===403||r.status===429||r.status>=500){
+      let body=null; try{ body=await r.json(); }catch(e){}
+      const err=(body&&body.error)||{};
+      const reason=String((err.errors&&err.errors[0]&&err.errors[0].reason)||err.status||'');
+      const msg=String(err.message||('Error '+r.status));
+      const limited=r.status===429||r.status>=500||/rate.?limit|quota|backend|temporar/i.test(reason+' '+msg);
+      if(limited&&attempt<5){
+        const ra=Number(r.headers.get('Retry-After'))||0;
+        await sleep(ra?Math.min(20000,ra*1000):Math.min(16000,900*Math.pow(2,attempt))+Math.random()*500);
+        attempt++; continue;
+      }
+      const e=new Error(msg); e.status=r.status; e.reason=reason; throw e;
+    }
+    if(!r.ok){ let m='Error '+r.status; try{ m=(await r.json()).error.message; }catch(e){} const err=new Error(m); err.status=r.status; throw err; }
+    return r.status===204?null:r.json();
+  }
 }
 const enc=encodeURIComponent;
 async function pool(items,limit,fn){
@@ -359,6 +383,7 @@ async function pullCfg(){
   const d=String(cal.description||'');
   const at=d.startsWith(PREFIX)?PREFIX.length:(d.startsWith('DH1:')?4:-1);
   if(at>0){ try{ applyCfg(JSON.parse(d.slice(at))); }catch(e){} }
+  lastCfg=JSON.stringify(packCfg());
 }
 async function pushCfg(){
   await api('/calendars/'+enc(S.calendarId),{method:'PATCH',body:JSON.stringify({description:PREFIX+JSON.stringify(packCfg())})});
@@ -397,9 +422,45 @@ async function listEvents(from,to){
   const map={};
   (await listEventsRaw(from,to)).forEach(ev=>{
     const k=ev.extendedProperties.private.dhKey;
-    if(k) map[k]=ev;
+    if(k&&(!map[k]||evScore(ev)>evScore(map[k]))) map[k]=ev;
   });
   return map;
+}
+const evScore=ev=>{
+  const p=(ev.extendedProperties&&ev.extendedProperties.private)||{};
+  const t=new Date(ev.updated||ev.created||0).getTime()||0;
+  return (p.dhDone==='1'?1e15:0)+t;
+};
+async function findByUid(uidv){
+  if(!uidv) return [];
+  try{
+    const q=new URLSearchParams({iCalUID:uidv,maxResults:'10',singleEvents:'true',showDeleted:'false'});
+    const r=await api('/calendars/'+enc(S.calendarId)+'/events?'+q);
+    return (r.items||[]).filter(ev=>ev&&ev.id&&ev.status!=='cancelled');
+  }catch(e){ return []; }
+}
+async function dropDupes(evs){
+  const groups=new Map();
+  evs.forEach(ev=>{
+    const p=(ev.extendedProperties&&ev.extendedProperties.private)||{};
+    const k=p.dhKey||ev.iCalUID||ev.id;
+    if(!groups.has(k)) groups.set(k,[]);
+    groups.get(k).push(ev);
+  });
+  const map={};
+  let removed=0;
+  for(const [k,arr] of groups){
+    arr.sort((x,y)=>evScore(y)-evScore(x));
+    map[k]=arr[0];
+    for(const ev of arr.slice(1)){
+      try{ await api('/calendars/'+enc(S.calendarId)+'/events/'+enc(ev.id),{method:'DELETE'}); removed++; }
+      catch(e){}
+    }
+  }
+  return {map,removed};
+}
+async function loadEvents(from,to){
+  return await dropDupes(await listEventsRaw(from,to));
 }
 async function upsert(a,mark){
   const prev=EVMAP[a.key];
@@ -408,17 +469,29 @@ async function upsert(a,mark){
   const body=eventBody(a,prev,mark);
   body.iCalUID='dh-'+a.key.replace('|','-')+'@deberes.hogar';
   const json=JSON.stringify(body);
+  const cal='/calendars/'+enc(S.calendarId)+'/events';
   if(prev&&prev.id){
-    EVMAP[a.key]=await api('/calendars/'+enc(S.calendarId)+'/events/'+enc(prev.id),{method:'PATCH',body:json});
-  }else{
-    try{ EVMAP[a.key]=await api('/calendars/'+enc(S.calendarId)+'/events',{method:'POST',body:json}); }
-    catch(e){
-      if(e.status!==409) throw e;
+    EVMAP[a.key]=await api(cal+'/'+enc(prev.id),{method:'PATCH',body:json});
+    return;
+  }
+  try{
+    EVMAP[a.key]=await api(cal,{method:'POST',body:json});
+  }catch(e){
+    if(e.status!==409) throw e;
+    // El evento ya existe en el calendario: lo buscamos por identificador.
+    let found=await findByUid(body.iCalUID);
+    if(!found.length){
       const d=parseISO(a.key.split('|')[0]);
-      const map=await listEvents(addDays(d,-1),addDays(d,8));
-      const found=map[a.key]; if(!found) throw e;
-      EVMAP[a.key]=await api('/calendars/'+enc(S.calendarId)+'/events/'+enc(found.id),{method:'PATCH',body:json});
+      found=(await listEventsRaw(addDays(d,-2),addDays(d,9))).filter(ev=>{
+        const p=ev.extendedProperties&&ev.extendedProperties.private;
+        return p&&p.dhKey===a.key;
+      });
     }
+    if(!found.length){ await sleep(700); found=await findByUid(body.iCalUID); }
+    if(!found.length) throw e;
+    found.sort((x,y)=>evScore(y)-evScore(x));
+    EVMAP[a.key]=await api(cal+'/'+enc(found[0].id),{method:'PATCH',body:json});
+    for(const ev of found.slice(1)){ try{ await api(cal+'/'+enc(ev.id),{method:'DELETE'}); }catch(x){} }
   }
 }
 function needsUpdate(a){
@@ -437,7 +510,8 @@ async function pushWeeks(weeks){
     if(dateAt(a.date,a.chore.time).getTime()<now-60000) continue;
     want.push(a);
   }
-  EVMAP=await listEvents(addDays(mon,-1),addDays(mon,weeks*7+2));
+  const loaded=await loadEvents(addDays(mon,-1),addDays(mon,weeks*7+2));
+  EVMAP=loaded.map;
   const jobs=want.filter(needsUpdate);
   await pool(jobs,5,a=>upsert(a));
   const del=Object.keys(EVMAP).filter(k=>k.split('|')[0]>=limit&&!valid.has(k));
@@ -449,6 +523,20 @@ async function pushWeeks(weeks){
 }
 
 /* ---------- calendario ---------- */
+async function cleanCalendar(){
+  if(!S.calendarId){ toast('Primero vincula el calendario'); return; }
+  try{ await auth(); }catch(e){ toast(e.message,6000); return; }
+  try{
+    const from=addDays(new Date(),-70), to=addDays(new Date(),140);
+    const evs=await listEventsRaw(from,to);
+    const {removed}=await dropDupes(evs);
+    const mon=addDays(monday(new Date()),wOff*7);
+    EVMAP=await listEvents(addDays(mon,-1),addDays(mon,8));
+    toast(removed?('Se quitaron '+removed+' deberes duplicados'):'No hay duplicados',4500);
+    render();
+  }catch(e){ toast('No se pudo limpiar: '+e.message,6000); }
+}
+
 async function listWritable(){
   const r=await api('/users/me/calendarList?maxResults=250');
   return (r.items||[]).filter(c=>c.accessRole==='owner'||c.accessRole==='writer');
@@ -459,7 +547,7 @@ async function findCalendar(){
 async function createCalendar(){
   const c=await api('/calendars',{method:'POST',body:JSON.stringify({summary:'Deberes del hogar',timeZone:TZ})});
   S.calendarId=c.id; S.calendarName=c.summary||'Deberes del hogar'; save();
-  await pushCfg();
+  await pushCfg(); lastCfg=JSON.stringify(packCfg());
   return S.calendarName;
 }
 async function shareAll(){
@@ -498,8 +586,10 @@ async function syncSunday(){
     recurrence:['RRULE:FREQ=WEEKLY;BYDAY=SU'],
     reminders:{useDefault:false,overrides:[{method:'popup',minutes:0}]},
     extendedProperties:{private:{dhSunday:'1'}}};
-  if(found) await api('/calendars/'+cal+'/events/'+enc(found.id),{method:'PATCH',body:JSON.stringify(body)});
-  else await api('/calendars/'+cal+'/events',{method:'POST',body:JSON.stringify(body)});
+  if(found){
+    await api('/calendars/'+cal+'/events/'+enc(found.id),{method:'PATCH',body:JSON.stringify(body)});
+    for(const ev of foundAll.slice(1)){ try{ await api('/calendars/'+cal+'/events/'+enc(ev.id),{method:'DELETE'}); }catch(e){} }
+  }else await api('/calendars/'+cal+'/events',{method:'POST',body:JSON.stringify(body)});
   sundaySig=sig;
 }
 
@@ -515,26 +605,36 @@ async function connect(){
   if(S.calendarId) await pullCfg();
 }
 async function refresh(quiet){
-  if(!tok||Date.now()>=tokExp||!S.calendarId) return;
+  if(saving||!tok||Date.now()>=tokExp||!S.calendarId) return;
   try{
-    if(!dirty&&!saving) await pullCfg();
+    if(!dirty) await pullCfg();
     const mon=addDays(monday(new Date()),wOff*7);
     EVMAP=await listEvents(addDays(mon,-1),addDays(mon,8));
   }catch(e){ if(!quiet) throw e; }
   render();
 }
-function touch(){ dirty=true; paintStatus(); clearTimeout(saveTimer); saveTimer=setTimeout(flush,700); }
+function touch(){ dirty=true; rev++; paintStatus(); clearTimeout(saveTimer); saveTimer=setTimeout(()=>flush(),700); }
 async function flush(force){
   if(saving||(!dirty&&!force)) return;
   if(!S.calendarId||!tok||Date.now()>=tokExp){ paintStatus(); return; }
   saving=true; paintStatus();
+  const myRev=rev;
   try{
-    await pushCfg();
+    const cfg=JSON.stringify(packCfg());
+    if(cfg!==lastCfg){ await pushCfg(); lastCfg=cfg; }
     await pushWeeks(S.weeks);
     await syncSunday();
-    dirty=false;
-  }catch(e){ toast('No se pudo guardar: '+e.message,6000); }
+    if(rev===myRev) dirty=false;
+    saveFails=0;
+  }catch(e){
+    const msg=String((e&&e.message)||e);
+    const limited=/rate.?limit|quota|temporar/i.test(msg);
+    saveFails++;
+    toast(limited?'Google limitó las peticiones. Se reintentará solo.':'No se pudo guardar: '+msg,6500);
+    if(limited&&saveFails<=3){ clearTimeout(saveTimer); saveTimer=setTimeout(()=>flush(),2000*saveFails); }
+  }
   saving=false; paintStatus(); render();
+  if(dirty&&rev!==myRev){ clearTimeout(saveTimer); saveTimer=setTimeout(()=>flush(),700); }
 }
 
 /* ---------- UI base ---------- */
@@ -760,6 +860,10 @@ function viewAjustes(){
     <p class="sub" style="margin:0 0 12px">Guardas el resumen por persona, lo compartes como imagen y se borran esos deberes del calendario.</p>
     <button class="btn ghost" data-a="openmonth"><span class="i">${I.image}</span> Resumen del mes</button></div>`;
 
+  h+=`<div class="card"><div class="h2" style="margin:2px 0 8px">Calendario</div>
+    <p class="sub" style="margin:0 0 12px">Si ves deberes repetidos, quita las copias y deja uno por día y oficio.</p>
+    <button class="btn ghost" data-a="dedupe"><span class="i">${I.refresh}</span> Limpiar duplicados</button></div>`;
+
   h+=`<button class="btn" data-a="sync"><span class="i">${I.refresh}</span> Sincronizar ahora</button>
     <button class="btn ghost" data-a="share" style="margin-top:10px"><span class="i">${I.share}</span> Compartir con la familia</button>
     <button class="btn danger" data-a="reset" style="margin-top:10px"><span class="i">${I.trash}</span> Borrar datos de este teléfono</button>`;
@@ -896,10 +1000,11 @@ function onAction(e){
   if(a==='newcal'&&!ch){ run('Creando',async()=>{ await auth(); const n=await createCalendar(); await syncSunday(); return n; }); return; }
   if(a==='share'&&!ch){ run('Compartiendo',async()=>{ await auth(); const r=await shareAll();
       return `${r.added} nuevos${r.already?', '+r.already+' ya tenían':''}${r.failed?', '+r.failed+' fallaron':''}`; }); return; }
+  if(a==='dedupe'&&!ch){ cleanCalendar(); return; }
   if(a==='sync'&&!ch){
     S.weeks=Math.min(12,Math.max(1,+(document.getElementById('wk')||{}).value||S.weeks)); save();
-    run('Sincronizando',async()=>{ await auth(); await pullCfg(); await pushCfg(); await syncSunday();
-      const n=await pushWeeks(S.weeks); dirty=false; return n+' cambios'; });
+    run('Sincronizando',async()=>{ await auth(); await pullCfg(); await pushCfg(); lastCfg=JSON.stringify(packCfg());
+      await syncSunday(); const n=await pushWeeks(S.weeks); dirty=false; return n+' cambios'; });
     return;
   }
   if(a==='openmonth'&&!ch){ openMonth(); return; }
@@ -978,8 +1083,15 @@ async function openMonth(){
 }
 
 function groupStats(evs){
-  const per=new Map();
+  const byKey=new Map();
   evs.forEach(ev=>{
+    const pr=(ev.extendedProperties&&ev.extendedProperties.private)||{};
+    const k=pr.dhKey||ev.iCalUID||ev.id;
+    const cur=byKey.get(k);
+    if(!cur||evScore(ev)>evScore(cur)) byKey.set(k,ev);
+  });
+  const per=new Map();
+  byKey.forEach(ev=>{
     const pr=(ev.extendedProperties&&ev.extendedProperties.private)||{};
     const mem=S.members.find(m=>m.id===pr.dhMember)||{id:pr.dhMember,name:pr.dhMember||'Alguien',email:''};
     const day=(ev.start&&ev.start.dateTime)?new Date(ev.start.dateTime):null;
@@ -1149,7 +1261,7 @@ async function closeMonth(){
   S.archive=S.archive.filter(a=>a[0]!==key);
   S.archive.push([key,REPORT.rows.map(r=>[r.name,r.done.length,r.missed.length,r.byOther.length])]);
   save();
-  try{ await pushCfg(); }catch(e){}
+  try{ await pushCfg(); lastCfg=JSON.stringify(packCfg()); }catch(e){}
   REPORT=null; pendingMonth=null; EVMAP={};
   document.getElementById('report').classList.remove('open');
   toast('Mes cerrado · '+ok+' deberes borrados'+(fail?', '+fail+' no se pudieron borrar':''),fail?7000:4500);

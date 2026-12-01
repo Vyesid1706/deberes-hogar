@@ -12,6 +12,8 @@ App instalable (PWA) para repartir los deberes de la casa entre la familia, con 
 - **Aviso de domingo:** un recordatorio semanal (evento recurrente) para que todos revisen el reparto.
 - **Cierre de mes:** después del último domingo, la app prepara una imagen por persona con lo que completó, lo que le faltó y quién lo hizo por ella; al confirmar, borra esos deberes del calendario y guarda el resumen.
 - **Google Calendar:** un evento por deber, con recordatorio 30 min antes. Al re-sincronizar los eventos se actualizan, no se duplican, y nunca se crean para días ya pasados.
+- **Sin duplicados ni errores:** cada deber se identifica con su propio `iCalUID`; si Google responde que ya existe, la app lo busca y lo actualiza en vez de crear otro. Los límites de peticiones se reintentan con espera.
+- **Limpiar duplicados:** en Ajustes puedes quitar copias antiguas y dejar un solo evento por día y oficio.
 
 ## Cómo funciona (importante)
 
