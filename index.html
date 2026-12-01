@@ -254,7 +254,7 @@ const I={
 let S=load();
 let tok=null, tokExp=0, busy=false, tab='semana', wOff=0;
 let VIEW=[], EVMAP={}, CALPICK=[], CONNECTED=false;
-let dirty=false, saving=false, saveTimer=null, lastCfg='', rev=0, saveFails=0;
+let dirty=false, saving=false, lastCfg='';
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 let sundaySig='';
 let wheelChore=null, wheelRot=0, spinning=false, wheelResult=null;
@@ -467,7 +467,6 @@ async function upsert(a,mark){
   if(!prev&&dateAt(a.date,a.chore.time).getTime()<Date.now()-60000)
     throw new Error('Ese día ya pasó y no está en el calendario.');
   const body=eventBody(a,prev,mark);
-  body.iCalUID='dh-'+a.key.replace('|','-')+'@deberes.hogar';
   const json=JSON.stringify(body);
   const cal='/calendars/'+enc(S.calendarId)+'/events';
   if(prev&&prev.id){
@@ -478,16 +477,14 @@ async function upsert(a,mark){
     EVMAP[a.key]=await api(cal,{method:'POST',body:json});
   }catch(e){
     if(e.status!==409) throw e;
-    // El evento ya existe en el calendario: lo buscamos por identificador.
-    let found=await findByUid(body.iCalUID);
-    if(!found.length){
-      const d=parseISO(a.key.split('|')[0]);
-      found=(await listEventsRaw(addDays(d,-2),addDays(d,9))).filter(ev=>{
-        const p=ev.extendedProperties&&ev.extendedProperties.private;
-        return p&&p.dhKey===a.key;
-      });
-    }
-    if(!found.length){ await sleep(700); found=await findByUid(body.iCalUID); }
+    // El deber ya existe: lo buscamos por su clave y lo actualizamos.
+    const d=parseISO(a.key.split('|')[0]);
+    const find=async()=>(await listEventsRaw(addDays(d,-2),addDays(d,9))).filter(ev=>{
+      const p=ev.extendedProperties&&ev.extendedProperties.private;
+      return p&&p.dhKey===a.key;
+    });
+    let found=await find();
+    if(!found.length){ await sleep(800); found=await find(); }
     if(!found.length) throw e;
     found.sort((x,y)=>evScore(y)-evScore(x));
     EVMAP[a.key]=await api(cal+'/'+enc(found[0].id),{method:'PATCH',body:json});
@@ -613,29 +610,7 @@ async function refresh(quiet){
   }catch(e){ if(!quiet) throw e; }
   render();
 }
-function touch(){ dirty=true; rev++; paintStatus(); clearTimeout(saveTimer); saveTimer=setTimeout(()=>flush(),700); }
-async function flush(force){
-  if(saving||(!dirty&&!force)) return;
-  if(!S.calendarId||!tok||Date.now()>=tokExp){ paintStatus(); return; }
-  saving=true; paintStatus();
-  const myRev=rev;
-  try{
-    const cfg=JSON.stringify(packCfg());
-    if(cfg!==lastCfg){ await pushCfg(); lastCfg=cfg; }
-    await pushWeeks(S.weeks);
-    await syncSunday();
-    if(rev===myRev) dirty=false;
-    saveFails=0;
-  }catch(e){
-    const msg=String((e&&e.message)||e);
-    const limited=/rate.?limit|quota|temporar/i.test(msg);
-    saveFails++;
-    toast(limited?'Google limitó las peticiones. Se reintentará solo.':'No se pudo guardar: '+msg,6500);
-    if(limited&&saveFails<=3){ clearTimeout(saveTimer); saveTimer=setTimeout(()=>flush(),2000*saveFails); }
-  }
-  saving=false; paintStatus(); render();
-  if(dirty&&rev!==myRev){ clearTimeout(saveTimer); saveTimer=setTimeout(()=>flush(),700); }
-}
+function touch(){ dirty=true; save(); paintStatus(); }
 
 /* ---------- UI base ---------- */
 function toast(msg,ms=3800){const t=document.getElementById('toast');t.textContent=msg;t.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>t.style.display='none',ms);}
@@ -643,7 +618,8 @@ function paintStatus(){
   const el=document.getElementById('status'); if(!el) return;
   el.className='pill';
   if(saving){ el.textContent='Guardando'; el.classList.add('busy'); return; }
-  if(dirty){ el.textContent='Sin guardar'; el.classList.add('busy'); return; }
+  if(dirty){ el.textContent='Sin sincronizar'; el.classList.add('busy'); el.dataset.a='sync'; el.dataset.t=''; return; }
+  el.dataset.a='tab'; el.dataset.t='ajustes';
   if(CONNECTED&&tok){ el.textContent='Conectado'; el.classList.add('on'); return; }
   el.textContent=S.calendarId?'Conectar':'Configurar';
 }
@@ -987,7 +963,8 @@ function onAction(e){
 
   if(a==='sunday'&&ch){ S.sunday.on=el.checked; save(); touch(); render(); return; }
   if(a==='sundaytime'&&ch){ S.sunday.time=el.value||'20:00'; save(); touch(); return; }
-  if(a==='connect'&&!ch){ run('Conectando',async()=>{ tok=null; tokExp=0; await connect(); detectMonthEnd(); return S.calendarName||null; }); return; }
+  if(a==='connect'&&!ch){ run('Conectando',async()=>{ tok=null; tokExp=0; await connect(); detectMonthEnd();
+      if(S.calendarId) await refresh(true); return S.calendarName||null; }); return; }
   if(a==='findcal'&&!ch){ run('Buscando',async()=>{ await auth(); const c=await findCalendar();
       if(!c) throw new Error('No encontré el calendario. Pide que te lo compartan o créalo.');
       S.calendarId=c.id; S.calendarName=c.summary; save(); await pullCfg(); return c.summary; }); return; }
@@ -1003,8 +980,15 @@ function onAction(e){
   if(a==='dedupe'&&!ch){ cleanCalendar(); return; }
   if(a==='sync'&&!ch){
     S.weeks=Math.min(12,Math.max(1,+(document.getElementById('wk')||{}).value||S.weeks)); save();
-    run('Sincronizando',async()=>{ await auth(); await pullCfg(); await pushCfg(); lastCfg=JSON.stringify(packCfg());
-      await syncSunday(); const n=await pushWeeks(S.weeks); dirty=false; return n+' cambios'; });
+    run('Sincronizando',async()=>{
+      await auth();
+      if(dirty){ await pushCfg(); lastCfg=JSON.stringify(packCfg()); }
+      else { try{ await pullCfg(); }catch(e){} }
+      await syncSunday();
+      const n=await pushWeeks(S.weeks);
+      dirty=false; paintStatus(); render();
+      return n?n+' deberes actualizados':'Todo al día';
+    });
     return;
   }
   if(a==='openmonth'&&!ch){ openMonth(); return; }
@@ -1279,9 +1263,7 @@ document.addEventListener('visibilitychange',()=>{
   detectMonthEnd();
   if((pendingMonth&&pendingMonth.key)!==before) render();
   refresh(true);
-  if(dirty) flush(true);
 });
-window.addEventListener('online',()=>{ if(dirty) flush(true); });
 </script>
 </body>
 </html>

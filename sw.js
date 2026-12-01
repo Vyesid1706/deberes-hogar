@@ -1,4 +1,4 @@
-const CACHE = 'deberes-hogar-v6';
+const CACHE = 'deberes-hogar-v7';
 const FILES = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png', './heart.svg'];
 
 self.addEventListener('install', e => {
