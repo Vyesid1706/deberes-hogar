@@ -270,7 +270,6 @@ function load(){
   };
   const st=Object.assign(base,s);
   if(!st.clientId) st.clientId=CLIENT_ID_DEFAULT;
-  if(!st.since) st.since=iso(new Date());
   st.sunday=Object.assign({on:true,time:'20:00'}, s.sunday||{});
   if(!Array.isArray(st.archive)) st.archive=[];
   return st;
@@ -384,7 +383,7 @@ function eventBody(a,prev,mark){
       dhDone:done?'1':'0',dhBy:by,dhAt:at}}
   };
 }
-async function listEvents(from,to){
+async function listEventsRaw(from,to){
   const q=new URLSearchParams({
     privateExtendedProperty:'dhApp=1',
     timeMin:dateAt(from,'00:00').toISOString(),
@@ -392,9 +391,12 @@ async function listEvents(from,to){
     singleEvents:'true', maxResults:'2500'
   });
   const r=await api('/calendars/'+enc(S.calendarId)+'/events?'+q);
+  return (r.items||[]).filter(ev=>ev.extendedProperties&&ev.extendedProperties.private&&ev.extendedProperties.private.dhApp==='1');
+}
+async function listEvents(from,to){
   const map={};
-  (r.items||[]).forEach(ev=>{
-    const k=ev.extendedProperties&&ev.extendedProperties.private&&ev.extendedProperties.private.dhKey;
+  (await listEventsRaw(from,to)).forEach(ev=>{
+    const k=ev.extendedProperties.private.dhKey;
     if(k) map[k]=ev;
   });
   return map;
@@ -939,7 +941,6 @@ function detectMonthEnd(){
   }
   const key=y+'-'+String(m+1).padStart(2,'0');
   if(S.archive.some(a=>a[0]===key)||S.skipMonth===key){ pendingMonth=null; return null; }
-  if(S.since&&iso(lastSundayOf(y,m))<S.since){ pendingMonth=null; return null; }
   pendingMonth={y,m,key,from:new Date(y,m,1),to:new Date(y,m+1,0),label:MONTHS[m]+' '+y};
   return pendingMonth;
 }
@@ -960,9 +961,8 @@ async function openMonth(){
     if(m<0){ m=11; y--; }
     p={y,m,from:new Date(y,m,1),to:new Date(y,m+1,0),label:MONTHS[m]+' '+y};
   }
-  let map={};
-  try{ map=await listEvents(p.from,p.to); }catch(e){ toast('Error: '+e.message,6000); return; }
-  const evs=Object.values(map);
+  let evs=[];
+  try{ evs=await listEventsRaw(p.from,p.to); }catch(e){ toast('Error: '+e.message,6000); return; }
   if(!evs.length){
     S.skipMonth=monthKey(p); save();
     if(pendingMonth) pendingMonth=null;
@@ -970,8 +970,10 @@ async function openMonth(){
     render();
     return;
   }
+  const map={};
+  evs.forEach(ev=>{ const k=ev.extendedProperties&&ev.extendedProperties.private&&ev.extendedProperties.private.dhKey; if(k) map[k]=ev; });
   const rows=groupStats(evs);
-  REPORT={p,rows,map};
+  REPORT={p,rows,map,evs};
   renderReport();
 }
 
@@ -1137,7 +1139,7 @@ async function shareReport(){
 async function closeMonth(){
   if(!REPORT) return;
   if(!confirm('Se borrarán del calendario los deberes de '+REPORT.p.label+'. El resumen ya quedó guardado. ¿Seguir?')) return;
-  const ids=Object.values(REPORT.map).map(ev=>ev.id).filter(Boolean);
+  const ids=[...new Set((REPORT.evs||Object.values(REPORT.map)).map(ev=>ev.id).filter(Boolean))];
   let ok=0, fail=0;
   await pool(ids,4,async id=>{
     try{ await api('/calendars/'+enc(S.calendarId)+'/events/'+enc(id),{method:'DELETE'}); ok++; }
@@ -1156,8 +1158,8 @@ async function closeMonth(){
 }
 
 /* ---------- arranque ---------- */
-render();
 detectMonthEnd();
+render();
 if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
 document.addEventListener('visibilitychange',()=>{
   if(document.hidden) return;
